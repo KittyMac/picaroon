@@ -129,9 +129,13 @@ public class Connection: Actor, AnyConnection {
 
     private var lastCommunicationTime: TimeInterval = ProcessInfo.processInfo.systemUptime
 
+    // bufferSize is the maximum the read buffer may grow to (maxRequestInBytes); capacity is what is
+    // currently allocated. Connections open at a small capacity and grow on demand, so a burst of
+    // concurrent connections does not each reserve the maximum up front.
     private var bufferSize = 1024 * 1024 * 2
+    private var capacity = 1024 * 16
     private var buffer: UnsafeMutablePointer<UInt8>
-    private let endPtr: UnsafeMutablePointer<UInt8>
+    private var endPtr: UnsafeMutablePointer<UInt8>
     private var currentPtr: UnsafeMutablePointer<UInt8>
 
     var unsafeUserSession: UserSession?
@@ -173,13 +177,14 @@ public class Connection: Actor, AnyConnection {
         serverTimeout = config.serverTimeout
         
         bufferSize = config.maxRequestInBytes
+        capacity = min(config.initialRequestBufferInBytes, bufferSize)
         connectionMaxBackoff = config.connectionMaxBackoff
 
-        buffer = UnsafeMutablePointer<UInt8>.allocate(capacity: bufferSize + 32)
+        buffer = UnsafeMutablePointer<UInt8>.allocate(capacity: capacity + 32)
         buffer.initialize(to: 0)
 
         currentPtr = buffer
-        endPtr = buffer + bufferSize
+        endPtr = buffer + capacity
 
         super.init()
 
@@ -191,6 +196,26 @@ public class Connection: Actor, AnyConnection {
 
     deinit {
         buffer.deallocate()
+    }
+
+    // Doubles the read buffer (capped at bufferSize), preserving the bytes already received.
+    // Returns false if the buffer is already at bufferSize, meaning the request exceeds the maximum.
+    @discardableResult
+    private func growReadBuffer() -> Bool {
+        guard capacity < bufferSize else { return false }
+        let used = currentPtr - buffer
+        let newCapacity = min(bufferSize, capacity * 2)
+        let newBuffer = UnsafeMutablePointer<UInt8>.allocate(capacity: newCapacity + 32)
+        newBuffer.initialize(to: 0)
+        if used > 0 {
+            newBuffer.update(from: buffer, count: used)
+        }
+        buffer.deallocate()
+        buffer = newBuffer
+        capacity = newCapacity
+        currentPtr = buffer + used
+        endPtr = buffer + newCapacity
+        return true
     }
     
     public func unsafeFileDescriptor() -> Int32 {
@@ -325,6 +350,19 @@ public class Connection: Actor, AnyConnection {
             return
         }
         
+        // Ensure there is room to read. The buffer grows on demand up to bufferSize; only when it is
+        // already at the maximum and still full is the request genuinely too large.
+        if currentPtr >= endPtr {
+            guard growReadBuffer() else {
+                if config.debug {
+                    fputs("Connection failed: incoming packet too large\n", stderr)
+                }
+                _beSendTooLargeError()
+                ConnectionManager_CloseConnection(connection: self)
+                return
+            }
+        }
+
         // Read some data onto the current buffer position
         let bytesRead = socket.recv(bytes: currentPtr,
                                     count: (endPtr - currentPtr))
@@ -342,17 +380,6 @@ public class Connection: Actor, AnyConnection {
         lastCommunicationTime = ProcessInfo.processInfo.systemUptime
 
         currentPtr += bytesRead
-
-        // if we're reading more data than our buffer allows, end the connection
-        if currentPtr >= endPtr {
-            if config.debug {
-                fputs("Connection failed: incoming packet too large\n", stderr)
-            }
-            
-            _beSendTooLargeError()
-            ConnectionManager_CloseConnection(connection: self)
-            return
-        }
 
         // Reject requests which can never parse (unsupported method, malformed headers, unsupported
         // body framing). Without this they look identical to an incomplete request and we would

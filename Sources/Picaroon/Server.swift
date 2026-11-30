@@ -54,6 +54,12 @@ public struct ServerConfig: Codable {
     public let writeTimeout: TimeInterval
     
     public let maxRequestInBytes: Int
+
+    /// Bytes allocated for a connection's read buffer when it opens. The buffer grows on demand up
+    /// to maxRequestInBytes as a request arrives, so this is the per-connection cost of an idle or
+    /// small request. Keeping it small lets many connections stay open without each reserving
+    /// maxRequestInBytes. Default 16 KB.
+    public let initialRequestBufferInBytes: Int
     
     /// Most connections open at once; beyond it new connections get a 503 and are closed.
     /// 0 (the default) picks a limit just under the process's file descriptor limit, leaving
@@ -93,6 +99,7 @@ public struct ServerConfig: Codable {
                 serverTimeout: TimeInterval = 30.0,
                 writeTimeout: TimeInterval = 10.0,
                 maxRequestInBytes: Int = 1024 * 1024 * 8,
+                initialRequestBufferInBytes: Int = 1024 * 16,
                 maxConnections: Int = 0,
                 connectionMaxBackoff: Double = 0.5,
                 cookieSecure: Bool = true,
@@ -107,6 +114,7 @@ public struct ServerConfig: Codable {
         self.serverTimeout = serverTimeout
         self.writeTimeout = writeTimeout
         self.maxRequestInBytes = maxRequestInBytes
+        self.initialRequestBufferInBytes = max(1024, min(initialRequestBufferInBytes, maxRequestInBytes))
         self.maxConnections = maxConnections
         self.connectionMaxBackoff = connectionMaxBackoff
         self.cookieSecure = cookieSecure
@@ -122,7 +130,7 @@ public struct ServerConfig: Codable {
     private enum CodingKeys: String, CodingKey {
         case address, port, basePath, clientTimeout, serverTimeout, maxRequestInBytes, connectionMaxBackoff
         case sessionPer, sessionActivityTimeout, maximumSessions, cookieSecure, cookieSameSite, debug
-        case writeTimeout, maxConnections
+        case writeTimeout, maxConnections, initialRequestBufferInBytes
     }
 
     // Explicit so that configs serialized before the cookie settings existed still decode (to the defaults)
@@ -135,6 +143,8 @@ public struct ServerConfig: Codable {
         serverTimeout = try container.decode(TimeInterval.self, forKey: .serverTimeout)
         writeTimeout = try container.decodeIfPresent(TimeInterval.self, forKey: .writeTimeout) ?? 10.0
         maxRequestInBytes = try container.decode(Int.self, forKey: .maxRequestInBytes)
+        let initialBuffer = try container.decodeIfPresent(Int.self, forKey: .initialRequestBufferInBytes) ?? (1024 * 16)
+        initialRequestBufferInBytes = max(1024, min(initialBuffer, maxRequestInBytes))
         maxConnections = try container.decodeIfPresent(Int.self, forKey: .maxConnections) ?? 0
         connectionMaxBackoff = try container.decode(Double.self, forKey: .connectionMaxBackoff)
         sessionPer = try container.decode(UserSessionPer.self, forKey: .sessionPer)
