@@ -153,4 +153,32 @@ open class UserSession: Actor {
     internal func _beAllowReassociation() -> Hitch? {
         return unsafeAllowReassociation()
     }
+
+    /// Give this session brand-new identifiers. Call it whenever the session's authentication or
+    /// privilege changes: right after a successful login, on logout, and on any elevation. Otherwise
+    /// identifiers handed out before the change (ie to an unauthenticated page load) would keep working
+    /// afterwards and carry the new privilege, which is session fixation (CWE-384).
+    ///
+    /// The session keeps its state; only its identifiers change. Its outstanding reassociation and access
+    /// tokens are revoked. In .window mode the other windows of the same browser follow it to the new
+    /// cookie and keep working.
+    ///
+    /// Call this before sending the response to the request that changed the privilege: that response
+    /// then carries the new cookie (Set-Cookie) and the new javascript UUID (the Session-Id header). The
+    /// client must adopt the new Session-Id from that response and send nothing else for this session
+    /// while the request is in flight, since a request carrying the old identifiers will no longer reach
+    /// this session.
+    ///
+    /// Returns the new javascript session UUID, or nil if this session is no longer live.
+    /// Call this from within the session (ie from safeHandleRequest); from elsewhere use
+    /// beRotateSessionIdentifiers(sender) { javascriptSessionUUID in ... }.
+    @discardableResult
+    public func unsafeRotateSessionIdentifiers() -> Hitch? {
+        guard unsafeReassociationIssuer?.rotateIdentifiers(for: self) == true else { return nil }
+        return unsafeJavascriptSessionUUID
+    }
+
+    internal func _beRotateSessionIdentifiers() -> Hitch? {
+        return unsafeRotateSessionIdentifiers()
+    }
 }

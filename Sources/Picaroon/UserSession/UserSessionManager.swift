@@ -17,6 +17,7 @@ internal protocol ReassociationTokenIssuer: AnyObject {
     func issueReassociationToken(for userSession: UserSession, timeout: TimeInterval) -> Hitch?
     func issueAccessToken(for userSession: UserSession, timeout: TimeInterval, singleUse: Bool) -> Hitch?
     func cookieLifetime(for userSession: UserSession) -> TimeInterval
+    func rotateIdentifiers(for userSession: UserSession) -> Bool
 }
 
 /// Session identifiers are always minted by the server. Identifiers supplied by the client
@@ -30,6 +31,10 @@ internal protocol ReassociationTokenIssuer: AnyObject {
 /// Moving a session to a client which has lost its cookie ("reassociation") requires a single-use
 /// token issued by UserSession.unsafeAllowReassociation(). Knowing a session's identifiers is never
 /// enough to move it.
+///
+/// Identifiers are rotated whenever the application changes a session's authentication or privilege
+/// (UserSession.unsafeRotateSessionIdentifiers(), ie right after a successful login), so identifiers
+/// known before the change never carry the new privilege.
 public class UserSessionManager<T: UserSession>: AnyUserSessionManager, ReassociationTokenIssuer {
 
     private let config: ServerConfig
@@ -112,12 +117,16 @@ public class UserSessionManager<T: UserSession>: AnyUserSessionManager, Reassoci
         sessionsByCookieSessionUUID[userSession.unsafeCookieSessionUUID, default: []].append(userSession)
     }
 
-    /// Removes index entries only if they point at this exact session, so removing one
-    /// session can never drop another session's entry that happens to share a key.
+    /// Removes the session from the indexes and revokes its outstanding tokens.
     private func unsafeUnindex(_ userSession: UserSession) {
         unsafeRevokeReassociationToken(for: userSession)
         unsafeRevokeAccessTokens(for: userSession)
+        unsafeRemoveIndexEntries(userSession)
+    }
 
+    /// Removes index entries only if they point at this exact session, so removing one
+    /// session can never drop another session's entry that happens to share a key.
+    private func unsafeRemoveIndexEntries(_ userSession: UserSession) {
         let sessionUUID = userSession.unsafeSessionUUID
         if sessionsByCombinedSessionUUID[sessionUUID] === userSession {
             sessionsByCombinedSessionUUID.removeValue(forKey: sessionUUID)
@@ -210,6 +219,43 @@ public class UserSessionManager<T: UserSession>: AnyUserSessionManager, Reassoci
         unsafeIndex(userSession)
 
         return userSession
+    }
+
+    // MARK: - Identifier rotation
+
+    /// Gives the session brand-new identifiers, so any identifiers known before now stop reaching it.
+    /// Call it when the session's authentication or privilege changes (login, logout, elevation); see
+    /// UserSession.unsafeRotateSessionIdentifiers().
+    ///
+    /// The session gets a new javascript UUID and a new cookie UUID, and its outstanding reassociation
+    /// and access tokens are revoked. In .window mode the cookie is shared by every window of the
+    /// browser, so the other sessions holding the old cookie move to the new one too (keeping their own
+    /// javascript UUIDs and tokens): the browser only ever holds one cookie value, and once the response
+    /// to this request sets the new one, those windows must still be found by it. Returns false if the
+    /// session is no longer live.
+    func rotateIdentifiers(for userSession: UserSession) -> Bool {
+        lock.lock()
+        defer {
+            lock.unlock()
+        }
+
+        guard unsafeIsIndexed(userSession) else { return false }
+
+        let oldCookieSessionUUID = userSession.unsafeCookieSessionUUID
+        let newCookieSessionUUID = UUID().uuidHitch
+        let siblings = (sessionsByCookieSessionUUID[oldCookieSessionUUID] ?? []).filter { $0 !== userSession }
+
+        unsafeUnindex(userSession)
+        userSession.unsafeUpdateSessionUUIDs(newCookieSessionUUID, UUID().uuidHitch)
+        unsafeIndex(userSession)
+
+        for sibling in siblings {
+            unsafeRemoveIndexEntries(sibling)
+            sibling.unsafeUpdateSessionUUIDs(newCookieSessionUUID, sibling.unsafeJavascriptSessionUUID)
+            unsafeIndex(sibling)
+        }
+
+        return true
     }
 
     // MARK: - Cookie lifetime
