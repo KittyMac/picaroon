@@ -65,6 +65,16 @@ public class UserSessionManager<T: UserSession>: AnyUserSessionManager, Reassoci
 
     private var lock = NSLock()
 
+    // Unconfirmed sessions in creation order, oldest first. A lookup that finds a session confirms it, so
+    // an unconfirmed session has never been used since it was created: the oldest unconfirmed session is
+    // the least recently used one. Entries are removed lazily (skipped when popped, compacted by the
+    // periodic sweep), keeping both insertion and eviction O(1).
+    private struct UnconfirmedEntry {
+        weak var userSession: UserSession?
+    }
+    private var unconfirmedQueue: [UnconfirmedEntry] = []
+    private var unconfirmedQueueHead = 0
+
     class func combined(_ cookieSessionUUID: Hitch, _ javascriptSessionUUID: Hitch) -> Hitch {
         let combined = Hitch(capacity: 80)
         combined.append(cookieSessionUUID)
@@ -218,6 +228,7 @@ public class UserSessionManager<T: UserSession>: AnyUserSessionManager, Reassoci
         userSession.unsafeUpdateSessionUUIDs(newCookieSessionUUID, UUID().uuidHitch)
         unsafeIndex(userSession)
 
+        userSession.unsafeIsConfirmed = true
         return userSession
     }
 
@@ -352,10 +363,11 @@ public class UserSessionManager<T: UserSession>: AnyUserSessionManager, Reassoci
         if entry.singleUse {
             unsafeRemoveAccessToken(accessToken, userSession)
         }
+        userSession.unsafeIsConfirmed = true
         return userSession
     }
 
-    private func checkExpiredSessions() {
+    internal func checkExpiredSessions() {
         lock.lock()
 
         // Remove any inactive sessions
@@ -379,16 +391,23 @@ public class UserSessionManager<T: UserSession>: AnyUserSessionManager, Reassoci
             unsafeRemoveAccessToken(token, entry.userSession)
         }
 
-        // Remove the sessions with the shorted inactivity timeouts
+        // Over the cap: unconfirmed sessions go first (least recently used first), then confirmed
+        // sessions with the soonest inactivity timeouts
+        while sessionsByCombinedSessionUUID.count > config.maximumSessions && unsafeEvictOldestUnconfirmed() {
+        }
         if sessionsByCombinedSessionUUID.count > config.maximumSessions {
-            var sorted = sessionsByCombinedSessionUUID.values.sorted(by: {  $0.unsafeActivityTimeoutEpoch() < $1.unsafeActivityTimeoutEpoch() })
-            while sessionsByCombinedSessionUUID.count > config.maximumSessions && sorted.count > 0 {
-                let userSession = sorted.removeFirst()
+            let sorted = sessionsByCombinedSessionUUID.values.sorted(by: {  $0.unsafeActivityTimeoutEpoch() < $1.unsafeActivityTimeoutEpoch() })
+            var idx = 0
+            while sessionsByCombinedSessionUUID.count > config.maximumSessions && idx < sorted.count {
+                let userSession = sorted[idx]
+                idx += 1
                 userSession.unsafeExpirationCode = 2
                 unsafeUnindex(userSession)
                 ConnectionManager_CloseConnection(session: userSession)
             }
         }
+
+        unsafeCompactUnconfirmedQueue()
 
         lock.unlock()
     }
@@ -408,6 +427,7 @@ public class UserSessionManager<T: UserSession>: AnyUserSessionManager, Reassoci
            let javascriptSessionUUID = javascriptSessionUUID,
            let userSession = sessionsByJavascriptSessionUUID[javascriptSessionUUID] {
             //print("HAPPY PATH 1: \(userSession.unsafeSessionUUID)")
+            userSession.unsafeIsConfirmed = true
             return userSession
         }
 
@@ -416,6 +436,7 @@ public class UserSessionManager<T: UserSession>: AnyUserSessionManager, Reassoci
            let javascriptSessionUUID = javascriptSessionUUID,
            let userSession = sessionsByCombinedSessionUUID[Self.combined(cookieSessionUUID, javascriptSessionUUID)] {
             //print("HAPPY PATH 2: \(userSession.unsafeSessionUUID)")
+            userSession.unsafeIsConfirmed = true
             return userSession
         }
 
@@ -424,6 +445,7 @@ public class UserSessionManager<T: UserSession>: AnyUserSessionManager, Reassoci
            let cookieSessionUUID = cookieSessionUUID,
            let userSession = sessionsByCookieSessionUUID[cookieSessionUUID]?.first {
             //print("HAPPY PATH 3: \(userSession.unsafeSessionUUID)")
+            userSession.unsafeIsConfirmed = true
             return userSession
         }
 
@@ -432,13 +454,84 @@ public class UserSessionManager<T: UserSession>: AnyUserSessionManager, Reassoci
 
         // Otherwise, this must be a new incoming session. Its identifiers are minted here; the only
         // client value we keep is a cookie we issued that is still live (another window, same browser).
+        // At the session cap, make room by evicting the least recently used unconfirmed session. If every
+        // session is confirmed, the new one is still created and the periodic sweep trims back to the cap.
+        if sessionsByCombinedSessionUUID.count >= config.maximumSessions {
+            unsafeEvictOldestUnconfirmed()
+        }
+
         let newCookieSessionUUID = unsafeIsLiveCookie(cookieSessionUUID) ? cookieSessionUUID! : UUID().uuidHitch
         let userSession = T(cookieSessionUUID: newCookieSessionUUID,
                             javascriptSessionUUID: UUID().uuidHitch,
                             sessionActivityTimeout: config.sessionActivityTimeout)
         //print("CREATING NEW USER SESSION: \(userSession.unsafeSessionUUID)")
+        userSession.unsafeIsConfirmed = false
+        unconfirmedQueue.append(UnconfirmedEntry(userSession: userSession))
         unsafeIndex(userSession)
         return userSession
+    }
+
+    // MARK: - Unconfirmed sessions (call with lock held)
+
+    private func unsafeIsPendingUnconfirmed(_ userSession: UserSession?) -> Bool {
+        guard let userSession = userSession else { return false }
+        return userSession.unsafeIsConfirmed == false && unsafeIsIndexed(userSession)
+    }
+
+    /// Evicts the oldest session which is still unconfirmed. Returns false if there is none.
+    @discardableResult
+    private func unsafeEvictOldestUnconfirmed() -> Bool {
+        while unconfirmedQueueHead < unconfirmedQueue.count {
+            let userSession = unconfirmedQueue[unconfirmedQueueHead].userSession
+            unconfirmedQueue[unconfirmedQueueHead].userSession = nil
+            unconfirmedQueueHead += 1
+
+            if let userSession = userSession, unsafeIsPendingUnconfirmed(userSession) {
+                userSession.unsafeExpirationCode = 2
+                unsafeUnindex(userSession)
+                ConnectionManager_CloseConnection(session: userSession)
+                unsafeTrimUnconfirmedQueueHead()
+                return true
+            }
+        }
+        unsafeTrimUnconfirmedQueueHead()
+        return false
+    }
+
+    /// Drops the consumed front of the queue once it is a large share of the storage.
+    private func unsafeTrimUnconfirmedQueueHead() {
+        if unconfirmedQueueHead >= 1024 && unconfirmedQueueHead * 2 >= unconfirmedQueue.count {
+            unconfirmedQueue.removeFirst(unconfirmedQueueHead)
+            unconfirmedQueueHead = 0
+        }
+    }
+
+    /// Removes entries for sessions which were confirmed or have gone away, so the queue only ever holds
+    /// about as many entries as there are unconfirmed sessions.
+    private func unsafeCompactUnconfirmedQueue() {
+        var compacted: [UnconfirmedEntry] = []
+        compacted.reserveCapacity(unconfirmedQueue.count - unconfirmedQueueHead)
+        for idx in unconfirmedQueueHead..<unconfirmedQueue.count where unsafeIsPendingUnconfirmed(unconfirmedQueue[idx].userSession) {
+            compacted.append(unconfirmedQueue[idx])
+        }
+        unconfirmedQueue = compacted
+        unconfirmedQueueHead = 0
+    }
+
+    internal func numberOfUnconfirmedQueueEntries() -> Int {
+        lock.lock()
+        defer {
+            lock.unlock()
+        }
+        return unconfirmedQueue.count - unconfirmedQueueHead
+    }
+
+    internal func numberOfUnconfirmedSessions() -> Int {
+        lock.lock()
+        defer {
+            lock.unlock()
+        }
+        return sessionsByCombinedSessionUUID.values.filter { $0.unsafeIsConfirmed == false }.count
     }
 
     public func end(_ userSession: UserSession) {

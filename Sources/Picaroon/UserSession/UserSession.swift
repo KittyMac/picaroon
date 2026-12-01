@@ -52,6 +52,13 @@ open class UserSession: Actor {
     public var safeSessionActivityTimeout: TimeInterval
     
     public var unsafeExpirationCode: Int = 0
+
+    /// False until a client is seen to own this session: it came back with the identifiers the server
+    /// minted for it (or redeemed one of its tokens). Sessions nobody comes back to (page loads in .window
+    /// mode, scanners, bots, clients that drop the Session-Id) stay unconfirmed, and when the session cap
+    /// is reached the oldest of them is evicted first to make room. Sessions not created by a
+    /// UserSessionManager count as confirmed.
+    public internal(set) var unsafeIsConfirmed: Bool = true
     
     func unsafeIsExpired() -> Bool {
         return Date().timeIntervalSince1970 > (lastActivityEpoch + safeSessionActivityTimeout)
