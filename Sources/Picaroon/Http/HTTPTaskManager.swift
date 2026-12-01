@@ -104,6 +104,7 @@ internal class HTTPTaskManager: Actor {
                     nsError.code == NSURLErrorNetworkConnectionLost ||
                     nsError.code == NSURLErrorCannotFindHost ||
                     nsError.code == NSURLErrorCannotConnectToHost ||
+                    nsError.code == NSURLErrorBadURL ||
                     nsError.code == -1001 || nsError.code == -1003 || nsError.code == -1005) {
                     shouldBeRetried = "timeout detected \(timeoutRetry), retrying \(request.url?.absoluteString ?? "unknown url")..."
                 }
@@ -127,6 +128,17 @@ internal class HTTPTaskManager: Actor {
                 if let nsError = error as? NSError,
                    nsError.domain == NSURLErrorDomain,
                    nsError.code == NSURLErrorCannotFindHost {
+                    retriesLeft = min(timeoutRetry, 3)
+                    retryDelay = 2.0
+                }
+
+                // "bad URL" (-1000) is also reported by CFNetwork for perfectly valid urls when the
+                // stream fails underneath it (_kCFStreamErrorCodeKey 22, EINVAL), seen on cellular
+                // path changes. Retry it, with the same small cap so a truly malformed url still
+                // fails quickly.
+                if let nsError = error as? NSError,
+                   nsError.domain == NSURLErrorDomain,
+                   nsError.code == NSURLErrorBadURL {
                     retriesLeft = min(timeoutRetry, 3)
                     retryDelay = 2.0
                 }
