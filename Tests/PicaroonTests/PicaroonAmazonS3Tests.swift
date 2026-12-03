@@ -207,6 +207,45 @@ final class PicaroonAmazonS3Tests: XCTestCase {
         wait(for: [expectation], timeout: 600)
     }
     
+    func testUploadAndDeleteS3() {
+        let expectation = XCTestExpectation(description: #function)
+
+        let data = Date().toISO8601Hitch().dataCopy()
+        let deletePath = "/v1/errorlogs/test_delete.txt"
+
+        HTTPSession.oneshot.beUploadToS3(credentials: credentials,
+                                         acl: nil,
+                                         storageType: nil,
+                                         key: deletePath,
+                                         contentType: .txt,
+                                         body: data,
+                                         Flynn.any) { data, response, error in
+            print("beUploadToS3 \(#file):\(#line)")
+            XCTAssertNil(error)
+        }.then().doDeleteFromS3(credentials: credentials,
+                                key: deletePath,
+                                Flynn.any) { data, response, error in
+            print("doDeleteFromS3 \(#file):\(#line)")
+            XCTAssertNil(error)
+            XCTAssertEqual(response?.statusCode, 204)
+        }.then().doDownloadFromS3(credentials: credentials.noCloudFront(),
+                                  key: deletePath,
+                                  contentType: .txt,
+                                  Flynn.any) { data, source, response, error in
+            print("doDownloadFromS3 \(#file):\(#line)")
+            // without s3:ListBucket a missing key is reported as 403, otherwise 404
+            XCTAssertTrue(error == "http 404" || error == "http 403")
+        }.then().doDeleteFromS3(credentials: credentials,
+                                key: badPath,
+                                Flynn.any) { data, response, error in
+            print("doDeleteFromS3 \(#file):\(#line)")
+            XCTAssertEqual(error, "http 403")
+            expectation.fulfill()
+        }
+
+        wait(for: [expectation], timeout: 600)
+    }
+
     func testUploadFileS3() {
         let expectation = XCTestExpectation(description: #function)
         
