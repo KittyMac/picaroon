@@ -44,8 +44,28 @@ internal struct S3InventoryManifest {
 
 internal struct S3InventoryEntry {
     let key: String
-    let size: Int64
-    let modifiedDate: Date
+    let size: Int64?            // nil when the inventory has no Size column
+    let modifiedDate: Date?     // nil when the inventory has no LastModifiedDate column
+}
+
+/// For an inventory: the inventory is a snapshot that can be older than the local copy
+/// (a later sync may already have fetched a newer version), so only download again when
+/// the inventory says S3 is newer, or the dates match but the size differs. Fields the
+/// inventory does not include are not compared.
+internal func localFileIsStale(_ localFile: LocalFile, comparedTo entry: S3InventoryEntry) -> Bool {
+    guard let localDate = localFile.modifiedDate else { return true }
+    guard let entryDate = entry.modifiedDate else { return false }
+    let delta = entryDate.timeIntervalSince(localDate)
+    if delta >= 1.0 {
+        return true
+    }
+    if delta > -1.0,
+       let entrySize = entry.size,
+       let localSize = localFile.size,
+       entrySize != localSize {
+        return true
+    }
+    return false
 }
 
 private let asciiQuote = UInt8(ascii: "\"")
@@ -249,13 +269,13 @@ internal func parseS3InventoryCSV(_ data: Data,
             }
             
             if rejected == false, column > lastNeededColumn, let key = key {
-                var size: Int64 = 0
+                var size: Int64? = nil
                 if let column = manifest.sizeColumn {
-                    size = inventoryInt(bytes, fieldStarts[column], fieldEnds[column]) ?? 0
+                    size = inventoryInt(bytes, fieldStarts[column], fieldEnds[column])
                 }
-                var modifiedDate = Date.distantPast
+                var modifiedDate: Date? = nil
                 if let column = manifest.lastModifiedColumn {
-                    modifiedDate = inventoryTimestamp(bytes, fieldStarts[column], fieldEnds[column]) ?? .distantPast
+                    modifiedDate = inventoryTimestamp(bytes, fieldStarts[column], fieldEnds[column])
                 }
                 entries.append(S3InventoryEntry(key: key, size: size, modifiedDate: modifiedDate))
             }
@@ -275,13 +295,14 @@ fileprivate func walkLocalFilesForInventory(localDirectoryUrl: URL,
     let localDirectoryPath = localDirectoryUrl.path
     
     if let enumerator = FileManager.default.enumerator(at: localDirectoryUrl,
-                                                       includingPropertiesForKeys: [.isRegularFileKey],
+                                                       includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey, .contentModificationDateKey],
                                                        options: [.skipsHiddenFiles, .skipsPackageDescendants]) {
         for case let fileURL as URL in enumerator {
             guard let resourceValues = try? fileURL.resourceValues(forKeys: Set([.isRegularFileKey])) else { continue }
             guard resourceValues.isRegularFile == true else { continue }
             
             let path = fileURL.path
+            let (size, modifiedDate) = localFileStats(fileURL)
             
             // Same key construction as beSyncToLocal
             guard let relativePath = path.components(separatedBy: localDirectoryPath).last else { continue }
@@ -290,7 +311,9 @@ fileprivate func walkLocalFilesForInventory(localDirectoryUrl: URL,
             
             filesByS3Key[s3Key] = LocalFile(name: fileURL.lastPathComponent,
                                             path: path,
-                                            s3Key: s3Key)
+                                            s3Key: s3Key,
+                                            size: size,
+                                            modifiedDate: modifiedDate)
         }
     }
     return filesByS3Key
@@ -385,14 +408,16 @@ extension HTTPSession {
                 for entry in sortedEntries {
                     let object = S3Object(keyPrefix: keyPrefix,
                                           key: entry.key,
-                                          size: entry.size,
-                                          modifiedDate: entry.modifiedDate)
+                                          size: entry.size ?? 0,
+                                          modifiedDate: entry.modifiedDate ?? .distantPast)
                     allObjects.append(object)
                     inventoryKeys.insert(entry.key)
-                    if localFiles[entry.key] == nil {
-                        pendingDownloads.append(object)
-                    } else {
+                    if let localFile = localFiles[entry.key],
+                       localFileIsStale(localFile, comparedTo: entry) == false {
                         skippedCount += 1
+                    } else {
+                        // Missing locally, or the inventory shows a newer object on S3
+                        pendingDownloads.append(object)
                     }
                 }
                 reportProgress()

@@ -18,6 +18,36 @@ internal struct LocalFile: Equatable, Comparable {
     let name: String
     let path: String
     let s3Key: String
+    var size: Int64? = nil
+    var modifiedDate: Date? = nil
+}
+
+// Filesystems differ in timestamp precision (some store whole seconds), and S3
+// LastModified is whole seconds, so dates within this window are treated as equal.
+private let syncDateTolerance: TimeInterval = 1.0
+
+/// Reads the size and modification date of a local file using resource values the
+/// directory enumerator was asked to prefetch.
+internal func localFileStats(_ fileURL: URL) -> (Int64?, Date?) {
+    guard let values = try? fileURL.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey]) else {
+        return (nil, nil)
+    }
+    return (values.fileSize.map { Int64($0) }, values.contentModificationDate)
+}
+
+/// For a live listing: the local copy is a mirror of S3, so any difference in size or
+/// modification date (in either direction) means the local copy is stale.
+/// Syncs stamp downloaded files with the S3 LastModified, so an unchanged object matches.
+internal func localFileDiffers(_ localFile: LocalFile, from object: S3Object) -> Bool {
+    guard let localSize = localFile.size,
+          let localDate = localFile.modifiedDate else {
+        // Could not read the local file's stats; download again rather than keep a possibly stale copy
+        return true
+    }
+    if localSize != object.size {
+        return true
+    }
+    return abs(localDate.timeIntervalSince(object.modifiedDate)) >= syncDateTolerance
 }
 
 extension HTTPSession {
@@ -34,7 +64,8 @@ extension HTTPSession {
         unsafeSend { _ in
             // Given an output directory, make its contents match the S3's content. This includes:
             // 1. removing any files which do not exist on the S3
-            // 2. downloading any files which do not exist locally
+            // 2. downloading any files which do not exist locally, or whose size or
+            //    modification date no longer match the S3 object
             // 3. Assumes that the contents of the S3 are stored lexographically
             
             func makeRelativePath(key: String) -> String {
@@ -57,7 +88,7 @@ extension HTTPSession {
             var localFilesByS3Key: [String: LocalFile] = [:]
             var localFilesSorted: [LocalFile] = []
             if let enumerator = FileManager.default.enumerator(at: localDirectoryUrl,
-                                                               includingPropertiesForKeys: [.isRegularFileKey],
+                                                               includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey, .contentModificationDateKey],
                                                                options: [.skipsHiddenFiles, .skipsPackageDescendants]) {
                 for case let fileURL as URL in enumerator {
                     guard let resourceValues = try? fileURL.resourceValues(forKeys: Set([.isRegularFileKey])) else { continue }
@@ -72,9 +103,12 @@ extension HTTPSession {
                     // never skew the marker and are never deleted
                     guard includeKey(s3Key) else { continue }
                     
+                    let (size, modifiedDate) = localFileStats(fileURL)
                     let localFile = LocalFile(name: fileURL.lastPathComponent,
                                               path: fileURL.path,
-                                              s3Key: s3Key)
+                                              s3Key: s3Key,
+                                              size: size,
+                                              modifiedDate: modifiedDate)
                     
                     localFilesByS3Key[s3Key] = localFile
                     localFilesSorted.append(localFile)
@@ -204,13 +238,15 @@ extension HTTPSession {
                 
                 for object in objects {
                     allObjectsByKey[object.key] = object
-                    if localFilesByS3Key[object.key] == nil {
-                        pendingDownloads.append(object)
-                    } else {
+                    if let localFile = localFilesByS3Key[object.key],
+                       localFileDiffers(localFile, from: object) == false {
                         skippedCount += 1
+                    } else {
+                        // Missing locally, or the local copy no longer matches S3
+                        pendingDownloads.append(object)
                     }
                 }
-                
+
                 let skipped = skippedCount, downloaded = downloadCount, total = allObjects.count
                 if sender.unsafeMessagesCount < 100 {
                     sender.unsafeSend { _ in
